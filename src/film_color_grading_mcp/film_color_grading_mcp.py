@@ -18,6 +18,11 @@ Phase 2.7: Attractor visualization prompt generation
     - Composite, split-view, and sequence prompt modes
     - Domain registry helper for emergent attractor discovery
 
+Decomposition: Inverse pipeline (text description → 5D coordinates)
+    - decompose_grading_from_description: keyword matching against visual types
+    - validate_grading_decomposition_round_trip: self-test fidelity check
+    - Layer 2 deterministic (0 LLM tokens)
+
 Complements Stage Lighting MCP: lighting defines where light comes from
 and how hard it is; color grading defines what the light *feels like*
 after it hits the sensor. Together they complete the full
@@ -1052,6 +1057,222 @@ def _extract_grading_keywords(text: str) -> Dict[str, List[str]]:
 
 
 # ============================================================================
+# Decomposition Helpers (Layer 2 — deterministic, 0 tokens)
+# ============================================================================
+# Inverse of the generative pipeline: text description → 5D coordinates.
+# Completes the round-trip: coordinates → prompt → image → description → coords.
+# Algorithm from decompose_design.py — keyword matching against GRADING_VISUAL_TYPES.
+
+_GRADING_DECOMPOSE_STOP_WORDS = frozenset({
+    'a', 'an', 'the', 'in', 'on', 'at', 'to', 'of', 'for', 'with',
+    'by', 'from', 'and', 'or', 'but', 'as', 'is', 'are', 'was', 'were',
+    'be', 'been', 'being', 'has', 'have', 'had', 'do', 'does', 'did',
+    'no', 'not', 'all', 'its', 'this', 'that', 'into', 'over',
+})
+
+# Tuning constants
+_DECOMPOSE_SUBSTRING_WEIGHT = 1.0   # Full fragment found in text
+_DECOMPOSE_WORD_OVERLAP_WEIGHT = 0.3  # Individual word from fragment
+_DECOMPOSE_OPTICAL_WEIGHT = 0.5     # Optical property value found
+_DECOMPOSE_COLOR_WEIGHT = 0.4       # Color association found
+_DECOMPOSE_SOFTMAX_TEMP = 1.5       # Higher = more uniform blending
+_DECOMPOSE_MIN_CONFIDENCE = 0.05    # Below this → domain not detected
+
+
+def _decompose_extract_fragments(keyword: str) -> List[str]:
+    """Extract matchable sub-phrases from a keyword string.
+
+    Sliding window of 2-4 words over the keyword, plus the full keyword.
+    Skips fragments that are mostly stop words.
+    """
+    words = keyword.lower().split()
+    fragments = []
+    if len(words) >= 3:
+        fragments.append(keyword.lower())
+    for window_size in [4, 3, 2]:
+        for i in range(len(words) - window_size + 1):
+            window = words[i:i + window_size]
+            frag = ' '.join(window)
+            content_words = [w for w in window
+                             if len(w) > 3 and w not in _GRADING_DECOMPOSE_STOP_WORDS]
+            if len(content_words) >= 1:
+                fragments.append(frag)
+    return fragments
+
+
+def _decompose_score_visual_type(
+    vtype_data: Dict[str, Any],
+    word_set: set,
+    full_text: str,
+) -> tuple:
+    """Score a single visual type against tokenized input text.
+
+    Returns (score, matched_fragments_list).
+    """
+    import re as _re
+    score = 0.0
+    matched = []
+
+    # --- Keyword fragment matching ---
+    for keyword in vtype_data.get("keywords", []):
+        fragments = _decompose_extract_fragments(keyword)
+        best_frag_score = 0.0
+        best_frag = None
+        for frag in fragments:
+            if frag in full_text:
+                if _DECOMPOSE_SUBSTRING_WEIGHT > best_frag_score:
+                    best_frag_score = _DECOMPOSE_SUBSTRING_WEIGHT
+                    best_frag = frag
+            else:
+                frag_words = set(frag.split()) - _GRADING_DECOMPOSE_STOP_WORDS
+                if frag_words:
+                    overlap = len(frag_words & word_set) / len(frag_words)
+                    word_score = overlap * _DECOMPOSE_WORD_OVERLAP_WEIGHT
+                    if word_score > best_frag_score:
+                        best_frag_score = word_score
+                        best_frag = frag
+        if best_frag and best_frag_score > 0:
+            score += best_frag_score
+            matched.append(best_frag)
+
+    # --- Optical property matching ---
+    optical = vtype_data.get("optical", {})
+    for prop_name, prop_value in optical.items():
+        prop_words = set(prop_value.lower().replace('_', ' ').split())
+        prop_overlap = len(prop_words & word_set)
+        if prop_overlap > 0:
+            score += _DECOMPOSE_OPTICAL_WEIGHT * (prop_overlap / len(prop_words))
+            matched.append(f"optical:{prop_value}")
+
+    # --- Color association matching ---
+    for color in vtype_data.get("color_associations", []):
+        color_lower = color.lower()
+        if color_lower in full_text:
+            score += _DECOMPOSE_COLOR_WEIGHT
+            matched.append(f"color:{color}")
+        else:
+            color_words = set(color_lower.split()) - _GRADING_DECOMPOSE_STOP_WORDS
+            if color_words:
+                overlap = len(color_words & word_set)
+                if overlap > 0:
+                    score += _DECOMPOSE_COLOR_WEIGHT * 0.5 * (overlap / len(color_words))
+
+    return score, matched
+
+
+def _decompose_softmax(scores: Dict[str, float]) -> Dict[str, float]:
+    """Softmax with temperature over type scores."""
+    if not scores or max(scores.values()) == 0:
+        n = len(scores)
+        return {k: 1.0 / n for k in scores} if n > 0 else {}
+    t = _DECOMPOSE_SOFTMAX_TEMP
+    max_s = max(scores.values())
+    exps = {k: math.exp((v - max_s) / t) for k, v in scores.items()}
+    total = sum(exps.values())
+    return {k: v / total for k, v in exps.items()}
+
+
+def _decompose_blend_coordinates(weights: Dict[str, float]) -> Dict[str, float]:
+    """Weighted average of visual type centers."""
+    result = {p: 0.0 for p in GRADING_PARAMETER_NAMES}
+    for vid, vdata in GRADING_VISUAL_TYPES.items():
+        w = weights.get(vid, 0)
+        if w > 0:
+            for p in GRADING_PARAMETER_NAMES:
+                result[p] += w * vdata["center"].get(p, 0)
+    return result
+
+
+def _decompose_grading(description: str) -> Dict[str, Any]:
+    """Core decomposition: text description → 5D grading coordinates.
+
+    Layer 2: deterministic, 0 LLM tokens.
+
+    Algorithm:
+      1. Tokenize description into word set + lowered full text
+      2. Score each GRADING_VISUAL_TYPES entry by keyword/optical/color match
+      3. Softmax scores → blend weights
+      4. Weighted-average visual type centers → 5D coordinates
+      5. Confidence = max_score / max_possible_score
+
+    Returns dict with coordinates, confidence, nearest_type, and metadata.
+    """
+    import re as _re
+
+    # 1. Tokenize
+    lower = description.lower()
+    word_set = set(_re.findall(r'[a-z]+(?:-[a-z]+)*', lower))
+
+    # 2. Score each visual type
+    type_scores = {}
+    all_matched = []
+    optical_matches = {}
+
+    for vid, vdata in GRADING_VISUAL_TYPES.items():
+        score, matched = _decompose_score_visual_type(vdata, word_set, lower)
+        type_scores[vid] = score
+        all_matched.extend(matched)
+        for m in matched:
+            if m.startswith("optical:"):
+                val = m.split(":", 1)[1]
+                for pn, pv in vdata.get("optical", {}).items():
+                    if pv == val:
+                        optical_matches[pn] = val
+
+    color_matches = [m.split(":", 1)[1] for m in all_matched if m.startswith("color:")]
+
+    # 3. Confidence
+    max_score = max(type_scores.values()) if type_scores else 0
+    # Max possible: 5 keywords × 1.0 + 3 optical × 0.5 + 5 colors × 0.4
+    max_possible = (5 * _DECOMPOSE_SUBSTRING_WEIGHT
+                    + 3 * _DECOMPOSE_OPTICAL_WEIGHT
+                    + 5 * _DECOMPOSE_COLOR_WEIGHT)
+    confidence = min(1.0, max_score / max_possible) if max_possible > 0 else 0.0
+
+    if confidence < _DECOMPOSE_MIN_CONFIDENCE:
+        return {
+            "domain_id": "film_color_grading",
+            "coordinates": {p: 0.5 for p in GRADING_PARAMETER_NAMES},
+            "confidence": 0.0,
+            "nearest_type": "",
+            "nearest_type_distance": None,
+            "type_scores": {k: round(v, 3) for k, v in type_scores.items()},
+            "type_weights": {},
+            "matched_fragments": [],
+            "optical_match": {},
+            "color_matches": [],
+            "detected": False,
+        }
+
+    # 4. Blend coordinates
+    weights = _decompose_softmax(type_scores)
+    coordinates = _decompose_blend_coordinates(weights)
+
+    # 5. Nearest type
+    nearest_type = max(type_scores, key=type_scores.get)
+    nearest_center = GRADING_VISUAL_TYPES[nearest_type]["center"]
+    nearest_distance = _grading_euclidean_distance(coordinates, nearest_center)
+
+    unique_matched = list(dict.fromkeys(
+        m for m in all_matched if not m.startswith(("optical:", "color:"))
+    ))
+
+    return {
+        "domain_id": "film_color_grading",
+        "coordinates": {k: round(v, 4) for k, v in coordinates.items()},
+        "confidence": round(confidence, 4),
+        "nearest_type": nearest_type,
+        "nearest_type_distance": round(nearest_distance, 4),
+        "type_scores": {k: round(v, 3) for k, v in type_scores.items()},
+        "type_weights": {k: round(v, 4) for k, v in weights.items()},
+        "matched_fragments": unique_matched,
+        "optical_match": optical_matches,
+        "color_matches": color_matches,
+        "detected": True,
+    }
+
+
+# ============================================================================
 # LAYER 1: Pure Taxonomy Tools (0 tokens)
 # ============================================================================
 
@@ -1499,6 +1720,113 @@ def extract_grading_visual_vocabulary(
 
 
 # ============================================================================
+# DECOMPOSITION: Text Description → 5D Coordinates (0 tokens)
+# ============================================================================
+
+@mcp.tool()
+def decompose_grading_from_description(description: str) -> str:
+    """Decompose a text description into 5D grading parameter coordinates.
+
+    LAYER 2: Deterministic keyword matching (0 LLM tokens).
+
+    Inverse of the generative pipeline. Takes an image description
+    (from Claude vision output, user text, or any aesthetic description)
+    and recovers the film color grading coordinates by matching against
+    the 6 GRADING_VISUAL_TYPES keyword/optical/color vocabularies.
+
+    Algorithm:
+      1. Tokenize → word set + lowered text
+      2. Score each visual type by keyword fragment, optical, and color match
+      3. Softmax → blend weights
+      4. Weighted-average of visual type centers → 5D coordinates
+      5. Confidence = how much grading vocabulary is present
+
+    Confidence is NOT "how good the image is" — it measures how much
+    of the film color grading domain's vocabulary is present in the
+    description. Low confidence means the description doesn't contain
+    grading-specific language, not that the image is bad.
+
+    Args:
+        description: Image description text (from Claude vision,
+                     user description, or any text describing an
+                     aesthetic artifact).
+
+    Returns:
+        JSON with coordinates, confidence, nearest visual type,
+        matched fragments, and scoring metadata.
+
+    Example:
+        >>> decompose_grading_from_description(
+        ...     "warm golden hour light with amber shadows, soft contrast, "
+        ...     "honey-toned highlights, and gentle pastel saturation"
+        ... )
+        {
+            "coordinates": {"shadow_warmth": 0.68, "highlight_warmth": 0.72, ...},
+            "confidence": 0.45,
+            "nearest_type": "warm_immersive",
+            ...
+        }
+    """
+    result = _decompose_grading(description)
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+def validate_grading_decomposition_round_trip() -> str:
+    """Test decomposition fidelity by round-tripping through visual types.
+
+    LAYER 2: Deterministic self-test (0 LLM tokens).
+
+    For each visual type, uses its own keywords as the "description",
+    decomposes back to coordinates, and measures reconstruction error.
+    If the decomposer can't recover coordinates from the keywords
+    that DEFINE the type, it can't handle real descriptions either.
+
+    Returns:
+        JSON with per-type accuracy, reconstruction error, and
+        overall nearest-type classification accuracy.
+    """
+    results = []
+
+    for vid, vdata in GRADING_VISUAL_TYPES.items():
+        # Use the type's own keywords as description
+        desc = ". ".join(vdata["keywords"])
+        decomp = _decompose_grading(desc)
+
+        # Per-parameter error vs original center
+        center = vdata["center"]
+        param_errors = {}
+        for p in GRADING_PARAMETER_NAMES:
+            original = center.get(p, 0)
+            recovered = decomp["coordinates"].get(p, 0)
+            param_errors[p] = abs(original - recovered)
+
+        reconstruction_error = sum(param_errors.values()) / len(param_errors)
+
+        results.append({
+            "type_id": vid,
+            "confidence": decomp["confidence"],
+            "nearest_type": decomp["nearest_type"],
+            "correct_nearest": decomp["nearest_type"] == vid,
+            "reconstruction_error": round(reconstruction_error, 4),
+            "param_errors": {k: round(v, 4) for k, v in param_errors.items()},
+            "matched_count": len(decomp["matched_fragments"]),
+        })
+
+    correct_count = sum(1 for r in results if r["correct_nearest"])
+    avg_error = sum(r["reconstruction_error"] for r in results) / len(results) if results else 0
+
+    return json.dumps({
+        "domain_id": "film_color_grading",
+        "total_types": len(results),
+        "correct_nearest_count": correct_count,
+        "nearest_accuracy": round(correct_count / len(results), 3) if results else 0,
+        "mean_reconstruction_error": round(avg_error, 4),
+        "per_type_results": results,
+    }, indent=2)
+
+
+# ============================================================================
 # PHASE 2.7: Attractor Visualization Prompt Generation (0 tokens)
 # ============================================================================
 
@@ -1697,7 +2025,7 @@ def get_server_info() -> str:
     """Get information about the Film Color Grading MCP server."""
     return json.dumps({
         "name": "Film Color Grading MCP",
-        "version": "1.0.0-phase2.7+tier4d",
+        "version": "1.0.0-phase2.7+tier4d+decompose",
         "architecture": "three_layer_olog",
         "description": (
             "DI colour science composition with zero-cost enhancement. "
@@ -1722,6 +2050,12 @@ def get_server_info() -> str:
             "prompt_modes": ["composite", "split_view", "sequence"],
         },
         "pipeline_position": "Stage Lighting → [Scene] → Film Color Grading → [Final Image]",
+        "decomposition": {
+            "tool": "decompose_grading_from_description",
+            "description": "Inverse pipeline: text description → 5D grading coordinates",
+            "layer": "Layer 2 (0 tokens, deterministic)",
+            "validation_tool": "validate_grading_decomposition_round_trip",
+        },
         "cost_model": "0 tokens Layers 1-2, creative synthesis at Layer 3",
     }, indent=2)
 
